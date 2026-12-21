@@ -3,11 +3,15 @@
 set -uo pipefail
 
 if [ -n "$CI_OK_NEEDS" ]; then
-  # A need with an output named `skip` is the gate: it does not count as work done.
-  verdict=$(jq -r '
-    if any(.[]; .outputs.skip? == "true") then "the gate skipped the CI jobs"
+  # A need with an output whose name starts with `skip` is the gate: it does not count as work done. It skipped this
+  # check when its `skip` (one check) or `skip-<check>` (named checks) is "true".
+  verdict=$(jq -r --arg check "${CI_OK_CHECK:-}" '
+    def is_gate: ((.outputs // {}) | keys | any(startswith("skip")));
+    def skipped: (.outputs // {}) as $o
+      | ($o.skip == "true") or ($check != "" and $o["skip-" + $check] == "true");
+    if any(.[]; skipped) then "the gate skipped the CI jobs"
     elif any(.[]; .result == "failure" or .result == "cancelled") then "a job failed or was cancelled"
-    elif any(.[] | select(.outputs.skip? == null); .result == "success") then "ok"
+    elif any(.[] | select(is_gate | not); .result == "success") then "ok"
     else "no CI job ran" end' <<<"$CI_OK_NEEDS") || {
     echo "::error title=ci-ok post::the needs input is not JSON; pass \${{ toJSON(needs) }}"
     exit 1

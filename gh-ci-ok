@@ -1,33 +1,43 @@
 #!/usr/bin/env bash
-# gh ci-ok: run a repository's CI on this machine and sign the commit off with the `ci-ok` commit status.
+# gh ci-ok: run a repository's CI on this machine and sign the commit off with `ci-ok` commit statuses.
 # https://github.com/decocms/gh-ci-ok (MIT). The idea follows basecamp/gh-signoff (MIT).
+# Bash 3.2 (macOS's /bin/bash): no associative arrays, no mapfile.
 set -uo pipefail
 
-VERSION=1.0.0
-CONTEXT=${CI_OK_CONTEXT:-ci-ok}
+VERSION=1.1.0
+BASE_CONTEXT=${CI_OK_CONTEXT:-ci-ok}
 CONFIG=.github/ci-ok.yml
 HEARTBEAT_SECONDS=${CI_OK_HEARTBEAT_SECONDS:-300}
 
 usage() {
   cat <<'EOF'
-gh ci-ok: run CI locally and sign off the commit with the `ci-ok` status.
+gh ci-ok: run CI locally and sign off the commit with `ci-ok` statuses.
 
 Usage:
-  gh ci-ok [--quick] [--rerun-remote] [--no-cancel]
-      Run the command from .github/ci-ok.yml on HEAD. HEAD must be clean and on GitHub.
-      At start: ci-ok = pending, and the Actions runs of the gated workflows for HEAD are cancelled.
-      Then ci-ok = success, or failure if the command fails or you press Ctrl-C.
-      --quick         run the `quick:` command instead of `run:`
+  gh ci-ok [<check>...] [--quick] [--rerun-remote] [--no-cancel]
+      Run checks from .github/ci-ok.yml on HEAD (all of them when none is named).
+      HEAD must be clean and on GitHub. Each check has its own status: `ci-ok/<check>`
+      (`ci-ok` for a config with a single `run:`).
+      At start: the statuses = pending; with every check, the Actions runs for HEAD are
+      cancelled (with some checks, the gate skips their jobs instead). Then each status =
+      success, or failure if its command fails or you press Ctrl-C.
+      --quick         run the `quick:` command instead of `run:` (single-check config)
       --rerun-remote  on failure or Ctrl-C, re-run the Actions runs for HEAD
       --no-cancel     leave the Actions runs alone
-  gh ci-ok status     Show the ci-ok status of HEAD
+  gh ci-ok status     Show the ci-ok statuses of HEAD
   gh ci-ok rerun      Re-run the latest finished Actions run of each gated workflow for HEAD
   gh ci-ok version
 
-.github/ci-ok.yml (one `key: value` per line):
+.github/ci-ok.yml, a single check (status `ci-ok`):
   run: make build && make test     # required
   quick: make build                # optional, for --quick
   workflows: ci.yml                # optional; default: the workflows that use decocms/gh-ci-ok/gate
+
+or named checks (statuses `ci-ok/build`, `ci-ok/ui-tests`), one `name: command` per indented line:
+  checks:
+    build: make build
+    ui-tests: make test
+  workflows: ci.yml
 EOF
 }
 
@@ -37,17 +47,62 @@ die() {
   exit 1
 }
 
-# The value of the first `key: value` line of the config, without surrounding quotes.
+trim_value() {
+  local v=$1
+  v=${v#"${v%%[![:space:]]*}"}
+  v=${v%"${v##*[![:space:]]}"}
+  if [[ $v == \"*\" || $v == \'*\' ]]; then
+    v=${v:1:${#v}-2}
+  fi
+  printf '%s' "$v"
+}
+
+# The value of the first top-level `key: value` line of the config.
 config_value() {
   local line
   line=$(grep -E "^$1:[[:space:]]" "$CONFIG" | head -1) || return 1
-  line=${line#"$1":}
-  line=${line#"${line%%[![:space:]]*}"}
-  line=${line%"${line##*[![:space:]]}"}
-  if [[ $line == \"*\" || $line == \'*\' ]]; then
-    line=${line:1:${#line}-2}
-  fi
+  line=$(trim_value "${line#"$1":}")
   [ -n "$line" ] && printf '%s' "$line"
+}
+
+# CHECK_NAMES and CHECK_CMDS (parallel arrays). A `checks:` block gives named checks; otherwise one check with an
+# empty name (status `ci-ok`) runs `run:`, or `quick:` with --quick.
+load_checks() {
+  local quick=$1 line name cmd in_block=0
+  CHECK_NAMES=()
+  CHECK_CMDS=()
+  if grep -qE '^checks:[[:space:]]*$' "$CONFIG"; then
+    [ "$quick" = 1 ] && die "--quick is for a config with run:/quick:; name the checks to run instead"
+    while IFS= read -r line || [ -n "$line" ]; do
+      if [[ $line =~ ^checks:[[:space:]]*$ ]]; then
+        in_block=1
+        continue
+      fi
+      [ "$in_block" = 1 ] || continue
+      [[ $line =~ ^[[:space:]]*(#.*)?$ ]] && continue
+      [[ $line =~ ^[[:space:]] ]] || break
+      [[ $line =~ ^[[:space:]]+([A-Za-z0-9_.-]+):[[:space:]]+(.+)$ ]] ||
+        die "$CONFIG: cannot read this line under checks: '$line'"
+      name=${BASH_REMATCH[1]}
+      cmd=$(trim_value "${BASH_REMATCH[2]}")
+      CHECK_NAMES+=("$name")
+      CHECK_CMDS+=("$cmd")
+    done <"$CONFIG"
+    [ "${#CHECK_NAMES[@]}" -gt 0 ] || die "$CONFIG: checks: has no 'name: command' lines"
+    return
+  fi
+  local key=run
+  [ "$quick" = 1 ] && key=quick
+  cmd=$(config_value "$key") || die "$CONFIG has no '$key:' line"
+  CHECK_NAMES=("")
+  CHECK_CMDS=("$cmd")
+}
+
+context_of() {
+  if [ -n "$1" ]; then printf '%s/%s' "$BASE_CONTEXT" "$1"; else printf '%s' "$BASE_CONTEXT"; fi
+}
+label_of() {
+  if [ -n "$1" ]; then printf '%s' "$1"; else printf '%s' "$BASE_CONTEXT"; fi
 }
 
 # REPO, DEFAULT_BRANCH, SHA (HEAD), from the repository root.
@@ -61,8 +116,9 @@ load_repo() {
   read -r REPO DEFAULT_BRANCH <<<"$info"
 }
 
+# post_status <context> <state> <description>
 post_status() {
-  gh api -X POST "repos/$REPO/statuses/$SHA" -f state="$1" -f context="$CONTEXT" -f description="${2:0:140}" --silent
+  gh api -X POST "repos/$REPO/statuses/$SHA" -f state="$2" -f context="$1" -f description="${3:0:140}" --silent
 }
 
 gated_workflows() {
@@ -76,6 +132,13 @@ gated_workflows() {
   done
 }
 
+workflows_or_warn() {
+  WORKFLOWS=$(gated_workflows)
+  [ -n "$WORKFLOWS" ] && return 0
+  say "no workflow uses decocms/gh-ci-ok/gate; name them with 'workflows:' in $CONFIG"
+  return 1
+}
+
 # Runs of a workflow for HEAD, newest first, as "id status". Leaves out pushes to the default branch: that run
 # verifies the merge, and the gate never skips it either. Filtered here, not with --commit: GitHub's head_sha filter
 # misses a run for the first minutes after it is created, which is when a run is cancelled.
@@ -86,16 +149,16 @@ runs_for_head() {
       | \"\(.databaseId) \(.status)\""
 }
 
-# The gated workflows, or a note that there are none.
-workflows_or_warn() {
-  WORKFLOWS=$(gated_workflows)
-  [ -n "$WORKFLOWS" ] && return 0
-  say "no workflow uses decocms/gh-ci-ok/gate; name them with 'workflows:' in $CONFIG"
-  return 1
-}
-
+# GitHub cancels whole runs, not single jobs, and a run lists a job only once it is about to start, so a run cannot be
+# told to contain only some checks' jobs. With every check: cancel every unfinished run of the gated workflows. With
+# some checks: cancel nothing; the gate of a run that has not decided yet sees the pending statuses and skips these
+# checks' jobs.
 cancel_remote() {
   local wf id status cancelled=0
+  if [ "$ALL_SELECTED" = 0 ]; then
+    say "some checks only: Actions runs are left running; their gate skips these checks if it has not run yet"
+    return 0
+  fi
   workflows_or_warn || return 0
   while read -r wf; do
     [ -n "$wf" ] || continue
@@ -131,6 +194,14 @@ rerun_remote() {
   [ "$rerun" -gt 0 ]
 }
 
+# The contexts still pending, one per line, in a file the heartbeat reads.
+PENDING_FILE=""
+pending_remove() {
+  local rest
+  rest=$(grep -vxF "$1" "$PENDING_FILE")
+  printf '%s\n' "$rest" | sed '/^$/d' >"$PENDING_FILE"
+}
+
 HEARTBEAT_PID=""
 start_heartbeat() {
   (
@@ -139,7 +210,9 @@ start_heartbeat() {
       sleep "$HEARTBEAT_SECONDS" &
       sleeper=$!
       wait "$sleeper"
-      post_status pending "$LABEL in progress" >/dev/null 2>&1
+      while IFS= read -r ctx; do
+        [ -n "$ctx" ] && post_status "$ctx" pending "$LABEL in progress" >/dev/null 2>&1
+      done <"$PENDING_FILE"
     done
   ) &
   HEARTBEAT_PID=$!
@@ -151,33 +224,71 @@ stop_heartbeat() {
     HEARTBEAT_PID=""
   fi
 }
+cleanup() {
+  stop_heartbeat
+  [ -n "$PENDING_FILE" ] && rm -f "$PENDING_FILE"
+}
 
 RERUN=0
 on_interrupt() {
+  local ctx
   trap - INT TERM HUP
   stop_heartbeat
   say "aborted"
-  post_status failure "$LABEL aborted" || say "could not post $CONTEXT = failure"
+  while IFS= read -r ctx; do
+    [ -n "$ctx" ] || continue
+    post_status "$ctx" failure "$LABEL aborted" || say "could not post $ctx = failure"
+  done <"$PENDING_FILE"
   if [ "$RERUN" = 1 ]; then rerun_remote; else say "gh ci-ok rerun: hand ${SHA:0:7} back to Actions"; fi
   exit 130
 }
 
 cmd_run() {
-  local key=run quick=0 cancel=1 command user code
+  local quick=0 cancel=1 user i n name ctx code failed=0 wanted found
+  local -a names=()
   while [ $# -gt 0 ]; do
     case "$1" in
-      --quick) key=quick quick=1 ;;
+      --quick) quick=1 ;;
       --rerun-remote) RERUN=1 ;;
       --no-cancel) cancel=0 ;;
       -h | --help) usage; exit 0 ;;
-      *) die "unknown option: $1 (gh ci-ok help)" ;;
+      -*) die "unknown option: $1 (gh ci-ok help)" ;;
+      *) names+=("$1") ;;
     esac
     shift
   done
 
   load_repo
   [ -f "$CONFIG" ] || die "no $CONFIG in this repository (gh ci-ok help)"
-  command=$(config_value "$key") || die "$CONFIG has no '$key:' line"
+  load_checks "$quick"
+
+  # SELECTED_NAMES/SELECTED_CMDS: the named checks, in the config's order; all of them when none is named.
+  SELECTED_NAMES=()
+  SELECTED_CMDS=()
+  n=${#CHECK_NAMES[@]}
+  if [ "${#names[@]}" -gt 0 ]; then
+    [ -n "${CHECK_NAMES[0]}" ] || die "$CONFIG has a single check; name checks under 'checks:' to run them one by one"
+    for wanted in "${names[@]}"; do
+      found=0
+      for ((i = 0; i < n; i++)); do [ "${CHECK_NAMES[i]}" = "$wanted" ] && found=1; done
+      [ "$found" = 1 ] || die "no check '$wanted' in $CONFIG (checks: ${CHECK_NAMES[*]})"
+    done
+    for ((i = 0; i < n; i++)); do
+      for wanted in "${names[@]}"; do
+        if [ "${CHECK_NAMES[i]}" = "$wanted" ]; then
+          SELECTED_NAMES+=("${CHECK_NAMES[i]}")
+          SELECTED_CMDS+=("${CHECK_CMDS[i]}")
+          break
+        fi
+      done
+    done
+  else
+    SELECTED_NAMES=("${CHECK_NAMES[@]}")
+    SELECTED_CMDS=("${CHECK_CMDS[@]}")
+  fi
+  ALL_SELECTED=0
+  [ "${#SELECTED_NAMES[@]}" = "$n" ] && ALL_SELECTED=1
+
   if [ -n "$(git status --porcelain)" ]; then
     git status --short >&2
     die "uncommitted changes: commit or stash them, so the signoff is for what is on GitHub"
@@ -187,40 +298,55 @@ cmd_run() {
 
   LABEL="local run by $user"
   [ "$quick" = 1 ] && LABEL="$LABEL (quick)"
-  post_status pending "$LABEL in progress" ||
-    die "could not post the $CONTEXT status on $REPO (it needs write access)"
+  PENDING_FILE=$(mktemp "${TMPDIR:-/tmp}/gh-ci-ok.XXXXXX") || die "mktemp failed"
+  trap cleanup EXIT
+  for name in "${SELECTED_NAMES[@]}"; do
+    ctx=$(context_of "$name")
+    post_status "$ctx" pending "$LABEL in progress" ||
+      die "could not post the $ctx status on $REPO (it needs write access)"
+    echo "$ctx" >>"$PENDING_FILE"
+    say "$ctx = pending on ${SHA:0:7} ($REPO)"
+  done
   trap on_interrupt INT TERM HUP
-  trap stop_heartbeat EXIT
-  say "$CONTEXT = pending on ${SHA:0:7} ($REPO)"
   [ "$cancel" = 1 ] && cancel_remote
   start_heartbeat
 
-  say "running: $command"
-  bash -c "$command"
-  code=$?
+  # Each check runs even when an earlier one failed, as independent CI jobs do.
+  for ((i = 0; i < ${#SELECTED_NAMES[@]}; i++)); do
+    name=${SELECTED_NAMES[i]}
+    ctx=$(context_of "$name")
+    say "$(label_of "$name"): ${SELECTED_CMDS[i]}"
+    bash -c "${SELECTED_CMDS[i]}"
+    code=$?
+    if [ "$code" = 0 ]; then
+      local done_label="local signoff by $user"
+      [ "$quick" = 1 ] && done_label="$done_label (quick)"
+      post_status "$ctx" success "$done_label" || say "$ctx passed, but posting success failed"
+      say "$ctx = success"
+    else
+      post_status "$ctx" failure "$LABEL failed (exit $code)" || say "could not post $ctx = failure"
+      say "$ctx = failure (exit $code)"
+      failed=$code
+    fi
+    pending_remove "$ctx"
+  done
   stop_heartbeat
   trap - INT TERM HUP
 
-  if [ "$code" = 0 ]; then
-    local done_label="local signoff by $user"
-    [ "$quick" = 1 ] && done_label="$done_label (quick)"
-    post_status success "$done_label" || die "the run passed, but posting $CONTEXT = success failed"
-    say "$CONTEXT = success on ${SHA:0:7}"
-    exit 0
-  fi
-  post_status failure "$LABEL failed (exit $code)" || say "could not post $CONTEXT = failure"
-  say "$CONTEXT = failure on ${SHA:0:7} (exit $code)"
+  [ "$failed" = 0 ] && exit 0
   if [ "$RERUN" = 1 ]; then rerun_remote; else say "gh ci-ok rerun: hand ${SHA:0:7} back to Actions"; fi
-  exit "$code"
+  exit "$failed"
 }
 
 cmd_status() {
-  local line
+  local lines
   load_repo
-  line=$(gh api "repos/$REPO/commits/$SHA/status" \
-    --jq ".statuses[] | select(.context == \"$CONTEXT\") | \"\(.state)  \(.description // \"\")  (\(.updated_at))\"") ||
+  lines=$(gh api "repos/$REPO/commits/$SHA/status" \
+    --jq ".statuses[] | select(.context == \"$BASE_CONTEXT\" or (.context | startswith(\"$BASE_CONTEXT/\")))
+      | \"\(.context): \(.state)  \(.description // \"\")  (\(.updated_at))\"") ||
     die "could not read the status of ${SHA:0:7}"
-  echo "${SHA:0:7} $CONTEXT: ${line:-none}"
+  echo "${SHA:0:7}"
+  echo "${lines:-no $BASE_CONTEXT status}"
 }
 
 cmd_rerun() {
@@ -231,9 +357,8 @@ cmd_rerun() {
 case "${1:-}" in
   version | --version) echo "gh ci-ok $VERSION" ;;
   help) usage ;;
-  "" | -*) cmd_run "$@" ;;
-  run) shift; cmd_run "$@" ;;
   status) cmd_status ;;
   rerun) cmd_rerun ;;
-  *) usage >&2; exit 1 ;;
+  run) shift; cmd_run "$@" ;;
+  *) cmd_run "$@" ;;
 esac

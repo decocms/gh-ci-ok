@@ -3,6 +3,11 @@ description: >-
   Outputs skip=true when the commit already has a successful ci-ok status, or a local `gh ci-ok` run on it is still
   alive (a fresh pending ci-ok). Expensive jobs then use `if: needs.gate.outputs.skip != 'true'`.
 inputs:
+  check:
+    description: >-
+      A named check from .github/ci-ok.yml (`checks:`). The status is then `<context>/<check>`, for example
+      `ci-ok/ui-tests`. Empty: the single status `<context>`.
+    default: ""
   context:
     description: The commit status context.
     default: ci-ok
@@ -31,7 +36,8 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
-        CI_OK_CONTEXT: ${{ inputs.context }}
+        CI_OK_CONTEXT: ${{ inputs.check && format('{0}/{1}', inputs.context, inputs.check) || inputs.context }}
+        CI_OK_CHECK: ${{ inputs.check }}
         CI_OK_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
         CI_OK_STALE_MINUTES: ${{ inputs.stale-minutes }}
         CI_OK_EVENT: ${{ github.event_name }}
