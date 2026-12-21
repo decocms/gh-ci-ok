@@ -77,10 +77,12 @@ gated_workflows() {
 }
 
 # Runs of a workflow for HEAD, newest first, as "id status". Leaves out pushes to the default branch: that run
-# verifies the merge, and the gate never skips it either.
+# verifies the merge, and the gate never skips it either. Filtered here, not with --commit: GitHub's head_sha filter
+# misses a run for the first minutes after it is created, which is when a run is cancelled.
 runs_for_head() {
-  gh run list -R "$REPO" --commit "$SHA" --workflow "$1" -L 50 --json databaseId,status,event,headBranch \
-    --jq ".[] | select((.event == \"push\" and .headBranch == \"$DEFAULT_BRANCH\") | not)
+  gh run list -R "$REPO" --workflow "$1" -L 100 --json databaseId,status,event,headBranch,headSha \
+    --jq ".[] | select(.headSha == \"$SHA\")
+      | select((.event == \"push\" and .headBranch == \"$DEFAULT_BRANCH\") | not)
       | \"\(.databaseId) \(.status)\""
 }
 
