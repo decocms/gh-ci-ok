@@ -1,3 +1,5 @@
-# gh ci-ok: what .github/workflows/ci.yml runs, on this machine.
-run: shellcheck gh-ci-ok gate/gate.sh post/post.sh && actionlint
+# Smoke test (not to merge)
+checks:
+  shellcheck: sleep 20 && shellcheck gh-ci-ok gate/gate.sh post/post.sh
+  actionlint: actionlint
 workflows: ci.yml

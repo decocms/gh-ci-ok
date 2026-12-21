@@ -1,5 +1,4 @@
-# This repository's own CI, adopting itself: the gate, shellcheck and actionlint, then ci-ok.
-# Local equivalent: `gh ci-ok` (.github/ci-ok.yml).
+# Smoke test of named checks (not to merge): shellcheck and actionlint are two checks.
 name: CI
 on:
   pull_request:
@@ -18,27 +17,39 @@ jobs:
       contents: read
       statuses: read
     outputs:
-      skip: ${{ steps.gate.outputs.skip }}
+      skip-shellcheck: ${{ steps.shellcheck.outputs.skip }}
+      skip-actionlint: ${{ steps.actionlint.outputs.skip }}
     steps:
       - uses: actions/checkout@v4
-      - id: gate
+      - id: shellcheck
         uses: ./gate
+        with:
+          check: shellcheck
+      - id: actionlint
+        uses: ./gate
+        with:
+          check: actionlint
 
-  lint:
+  shellcheck:
     needs: gate
-    if: needs.gate.outputs.skip != 'true'
+    if: needs.gate.outputs.skip-shellcheck != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: shellcheck
-        run: shellcheck gh-ci-ok gate/gate.sh post/post.sh
-      - name: actionlint
-        run: |
+      - run: shellcheck gh-ci-ok gate/gate.sh post/post.sh
+
+  actionlint:
+    needs: gate
+    if: needs.gate.outputs.skip-actionlint != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
           bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
           ./actionlint -color
 
-  ci-ok-post:
-    needs: [gate, lint]
+  ci-ok-shellcheck:
+    needs: [gate, shellcheck]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -48,4 +59,19 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./post
         with:
+          check: shellcheck
+          needs: ${{ toJSON(needs) }}
+
+  ci-ok-actionlint:
+    needs: [gate, actionlint]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./post
+        with:
+          check: actionlint
           needs: ${{ toJSON(needs) }}
