@@ -54,7 +54,7 @@ and CI runs again. Re-run the workflow, or push again.
    workflows: ci.yml              # optional; default: every workflow that uses decocms/gh-ci-ok/gate
    ```
 
-2. The CI workflow: a `gate` job first, `if:` on the expensive jobs, and a `ci-ok` job last.
+2. The CI workflow: a `gate` job first, `if:` on the expensive jobs, and a `ci-ok-post` job last.
 
    ```yaml
    jobs:
@@ -73,7 +73,7 @@ and CI runs again. Re-run the workflow, or push again.
        if: needs.gate.outputs.skip != 'true'
        # ...
 
-     ci-ok:
+     ci-ok-post: # not `ci-ok`: see below
        needs: [gate, build] # the gate and every job that must pass
        if: always()
        runs-on: ubuntu-latest
@@ -84,6 +84,9 @@ and CI runs again. Re-run the workflow, or push again.
            with:
              needs: ${{ toJSON(needs) }}
    ```
+
+   Do not name a job `ci-ok`. A job's check run has the job's name, and a required check named `ci-ok` accepts a
+   check run as well as a status, so a green `ci-ok` job would satisfy it even when it posted nothing.
 
    With `needs`, `post` posts only when no job failed or was cancelled, at least one job other than the gate
    succeeded, and the gate did not skip the work. A job skipped by its own `if:` (a main-only job on a pull request)
