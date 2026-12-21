@@ -86,8 +86,17 @@ runs_for_head() {
       | \"\(.databaseId) \(.status)\""
 }
 
+# The gated workflows, or a note that there are none.
+workflows_or_warn() {
+  WORKFLOWS=$(gated_workflows)
+  [ -n "$WORKFLOWS" ] && return 0
+  say "no workflow uses decocms/gh-ci-ok/gate; name them with 'workflows:' in $CONFIG"
+  return 1
+}
+
 cancel_remote() {
   local wf id status cancelled=0
+  workflows_or_warn || return 0
   while read -r wf; do
     [ -n "$wf" ] || continue
     while read -r id status; do
@@ -97,12 +106,13 @@ cancel_remote() {
         cancelled=$((cancelled + 1))
       fi
     done < <(runs_for_head "$wf")
-  done < <(gated_workflows)
+  done <<<"$WORKFLOWS"
   [ "$cancelled" -gt 0 ] || say "no queued or running Actions run to cancel"
 }
 
 rerun_remote() {
   local wf id status rerun=0
+  workflows_or_warn || return 1
   while read -r wf; do
     [ -n "$wf" ] || continue
     id="" status=""
@@ -117,7 +127,7 @@ rerun_remote() {
     else
       say "could not re-run $wf run $id"
     fi
-  done < <(gated_workflows)
+  done <<<"$WORKFLOWS"
   [ "$rerun" -gt 0 ]
 }
 
