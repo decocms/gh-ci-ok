@@ -1,0 +1,34 @@
+name: ci-ok post
+description: >-
+  Posts the ci-ok commit status as success when the CI jobs passed. Never posts failure, so a red Actions run cannot
+  undo a local signoff. A read-only token (a fork's pull request, Dependabot) gets a warning, not a failed job.
+inputs:
+  needs:
+    description: >-
+      The JSON of `toJSON(needs)` from a job with `if: always()`. Posts only if no need failed or was cancelled, the gate did
+      not skip the work, and at least one other need succeeded. Empty: posts unconditionally (the job's `if` decides).
+    default: ""
+  context:
+    description: The commit status context.
+    default: ci-ok
+  description:
+    description: The status description.
+    default: GitHub Actions
+  sha:
+    description: The commit. Default the pull request's head, else github.sha.
+    default: ""
+  token:
+    description: "Needs commit statuses write (the job's `permissions: statuses: write`)."
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        CI_OK_NEEDS: ${{ inputs.needs }}
+        CI_OK_CONTEXT: ${{ inputs.context }}
+        CI_OK_DESCRIPTION: ${{ inputs.description }}
+        CI_OK_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+        CI_OK_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+      run: '"$GITHUB_ACTION_PATH/post.sh"'

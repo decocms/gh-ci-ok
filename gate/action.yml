@@ -1,0 +1,40 @@
+name: ci-ok gate
+description: >-
+  Outputs skip=true when the commit already has a successful ci-ok status, or a local `gh ci-ok` run on it is still
+  alive (a fresh pending ci-ok). Expensive jobs then use `if: needs.gate.outputs.skip != 'true'`.
+inputs:
+  context:
+    description: The commit status context.
+    default: ci-ok
+  sha:
+    description: The commit to check. Default the pull request's head, else github.sha.
+    default: ""
+  stale-minutes:
+    description: >-
+      A pending ci-ok from a local run counts as alive for this long after its last heartbeat (`gh ci-ok` refreshes it
+      every 5 minutes). Older means the local run crashed, and CI runs.
+    default: "15"
+  token:
+    description: "Needs commit statuses read (the job's `permissions: statuses: read`)."
+    default: ${{ github.token }}
+outputs:
+  skip:
+    description: '"true" when the expensive jobs can be skipped, else "false".'
+    value: ${{ steps.gate.outputs.skip }}
+  reason:
+    description: Why, in one line.
+    value: ${{ steps.gate.outputs.reason }}
+runs:
+  using: composite
+  steps:
+    - id: gate
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        CI_OK_CONTEXT: ${{ inputs.context }}
+        CI_OK_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+        CI_OK_STALE_MINUTES: ${{ inputs.stale-minutes }}
+        CI_OK_EVENT: ${{ github.event_name }}
+        CI_OK_REF_NAME: ${{ github.ref_name }}
+        CI_OK_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      run: '"$GITHUB_ACTION_PATH/gate.sh"'

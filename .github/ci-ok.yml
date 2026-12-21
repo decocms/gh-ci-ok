@@ -1,0 +1,2 @@
+# gh ci-ok: what .github/workflows/ci.yml runs, on this machine.
+run: shellcheck gh-ci-ok gate/gate.sh post/post.sh && actionlint

@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# gh ci-ok: run a repository's CI on this machine and sign the commit off with the `ci-ok` commit status.
+# https://github.com/decocms/gh-ci-ok (MIT). The idea follows basecamp/gh-signoff (MIT).
+set -uo pipefail
+
+VERSION=1.0.0
+CONTEXT=${CI_OK_CONTEXT:-ci-ok}
+CONFIG=.github/ci-ok.yml
+HEARTBEAT_SECONDS=${CI_OK_HEARTBEAT_SECONDS:-300}
+
+usage() {
+  cat <<'EOF'
+gh ci-ok: run CI locally and sign off the commit with the `ci-ok` status.
+
+Usage:
+  gh ci-ok [--quick] [--rerun-remote] [--no-cancel]
+      Run the command from .github/ci-ok.yml on HEAD. HEAD must be clean and on GitHub.
+      At start: ci-ok = pending, and the Actions runs of the gated workflows for HEAD are cancelled.
+      Then ci-ok = success, or failure if the command fails or you press Ctrl-C.
+      --quick         run the `quick:` command instead of `run:`
+      --rerun-remote  on failure or Ctrl-C, re-run the Actions runs for HEAD
+      --no-cancel     leave the Actions runs alone
+  gh ci-ok status     Show the ci-ok status of HEAD
+  gh ci-ok rerun      Re-run the latest finished Actions run of each gated workflow for HEAD
+  gh ci-ok version
+
+.github/ci-ok.yml (one `key: value` per line):
+  run: make build && make test     # required
+  quick: make build                # optional, for --quick
+  workflows: ci.yml                # optional; default: the workflows that use decocms/gh-ci-ok/gate
+EOF
+}
+
+say() { echo "gh ci-ok: $*" >&2; }
+die() {
+  say "$*"
+  exit 1
+}
+
+# The value of the first `key: value` line of the config, without surrounding quotes.
+config_value() {
+  local line
+  line=$(grep -E "^$1:[[:space:]]" "$CONFIG" | head -1) || return 1
+  line=${line#"$1":}
+  line=${line#"${line%%[![:space:]]*}"}
+  line=${line%"${line##*[![:space:]]}"}
+  if [[ $line == \"*\" || $line == \'*\' ]]; then
+    line=${line:1:${#line}-2}
+  fi
+  [ -n "$line" ] && printf '%s' "$line"
+}
+
+# REPO, DEFAULT_BRANCH, SHA (HEAD), from the repository root.
+load_repo() {
+  local top info
+  top=$(git rev-parse --show-toplevel 2>/dev/null) || die "not in a git repository"
+  cd "$top" || die "cannot enter $top"
+  SHA=$(git rev-parse HEAD) || die "no HEAD commit"
+  info=$(gh repo view --json nameWithOwner,defaultBranchRef --jq '.nameWithOwner + " " + .defaultBranchRef.name') ||
+    die "gh cannot resolve the GitHub repository (gh auth login, or gh repo set-default)"
+  read -r REPO DEFAULT_BRANCH <<<"$info"
+}
+
+post_status() {
+  gh api -X POST "repos/$REPO/statuses/$SHA" -f state="$1" -f context="$CONTEXT" -f description="${2:0:140}" --silent
+}
+
+gated_workflows() {
+  local configured file
+  if configured=$(config_value workflows 2>/dev/null); then
+    printf '%s\n' "${configured//,/ }" | tr -s ' ' '\n' | sed '/^$/d'
+    return
+  fi
+  for file in .github/workflows/*.yml .github/workflows/*.yaml; do
+    [ -f "$file" ] && grep -q 'decocms/gh-ci-ok/gate@' "$file" && basename "$file"
+  done
+}
+
+# Runs of a workflow for HEAD, newest first, as "id status". Leaves out pushes to the default branch: that run
+# verifies the merge, and the gate never skips it either.
+runs_for_head() {
+  gh run list -R "$REPO" --commit "$SHA" --workflow "$1" -L 50 --json databaseId,status,event,headBranch \
+    --jq ".[] | select((.event == \"push\" and .headBranch == \"$DEFAULT_BRANCH\") | not)
+      | \"\(.databaseId) \(.status)\""
+}
+
+cancel_remote() {
+  local wf id status cancelled=0
+  while read -r wf; do
+    [ -n "$wf" ] || continue
+    while read -r id status; do
+      [ -n "$id" ] && [ "$status" != completed ] || continue
+      if gh run cancel "$id" -R "$REPO" >/dev/null 2>&1; then
+        say "cancelled $wf run $id ($status)"
+        cancelled=$((cancelled + 1))
+      fi
+    done < <(runs_for_head "$wf")
+  done < <(gated_workflows)
+  [ "$cancelled" -gt 0 ] || say "no queued or running Actions run to cancel"
+}
+
+rerun_remote() {
+  local wf id status rerun=0
+  while read -r wf; do
+    [ -n "$wf" ] || continue
+    id="" status=""
+    read -r id status < <(runs_for_head "$wf")
+    if [ -z "${id:-}" ]; then
+      say "$wf has no run for ${SHA:0:7}"
+    elif [ "$status" != completed ]; then
+      say "$wf run $id is still $status"
+    elif gh run rerun "$id" -R "$REPO" >/dev/null 2>&1; then
+      say "re-running $wf run $id: https://github.com/$REPO/actions/runs/$id"
+      rerun=$((rerun + 1))
+    else
+      say "could not re-run $wf run $id"
+    fi
+  done < <(gated_workflows)
+  [ "$rerun" -gt 0 ]
+}
+
+HEARTBEAT_PID=""
+start_heartbeat() {
+  (
+    trap 'kill "$sleeper" 2>/dev/null; exit 0' TERM
+    while :; do
+      sleep "$HEARTBEAT_SECONDS" &
+      sleeper=$!
+      wait "$sleeper"
+      post_status pending "$LABEL in progress" >/dev/null 2>&1
+    done
+  ) &
+  HEARTBEAT_PID=$!
+}
+stop_heartbeat() {
+  if [ -n "$HEARTBEAT_PID" ]; then
+    kill "$HEARTBEAT_PID" 2>/dev/null
+    wait "$HEARTBEAT_PID" 2>/dev/null
+    HEARTBEAT_PID=""
+  fi
+}
+
+RERUN=0
+on_interrupt() {
+  trap - INT TERM HUP
+  stop_heartbeat
+  say "aborted"
+  post_status failure "$LABEL aborted" || say "could not post $CONTEXT = failure"
+  if [ "$RERUN" = 1 ]; then rerun_remote; else say "gh ci-ok rerun: hand ${SHA:0:7} back to Actions"; fi
+  exit 130
+}
+
+cmd_run() {
+  local key=run quick=0 cancel=1 command user code
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --quick) key=quick quick=1 ;;
+      --rerun-remote) RERUN=1 ;;
+      --no-cancel) cancel=0 ;;
+      -h | --help) usage; exit 0 ;;
+      *) die "unknown option: $1 (gh ci-ok help)" ;;
+    esac
+    shift
+  done
+
+  load_repo
+  [ -f "$CONFIG" ] || die "no $CONFIG in this repository (gh ci-ok help)"
+  command=$(config_value "$key") || die "$CONFIG has no '$key:' line"
+  if [ -n "$(git status --porcelain)" ]; then
+    git status --short >&2
+    die "uncommitted changes: commit or stash them, so the signoff is for what is on GitHub"
+  fi
+  gh api "repos/$REPO/commits/$SHA" --silent 2>/dev/null || die "HEAD ${SHA:0:7} is not on GitHub: push it first"
+  user=$(gh api user --jq .login) || die "gh is not logged in"
+
+  LABEL="local run by $user"
+  [ "$quick" = 1 ] && LABEL="$LABEL (quick)"
+  post_status pending "$LABEL in progress" ||
+    die "could not post the $CONTEXT status on $REPO (it needs write access)"
+  trap on_interrupt INT TERM HUP
+  trap stop_heartbeat EXIT
+  say "$CONTEXT = pending on ${SHA:0:7} ($REPO)"
+  [ "$cancel" = 1 ] && cancel_remote
+  start_heartbeat
+
+  say "running: $command"
+  bash -c "$command"
+  code=$?
+  stop_heartbeat
+  trap - INT TERM HUP
+
+  if [ "$code" = 0 ]; then
+    local done_label="local signoff by $user"
+    [ "$quick" = 1 ] && done_label="$done_label (quick)"
+    post_status success "$done_label" || die "the run passed, but posting $CONTEXT = success failed"
+    say "$CONTEXT = success on ${SHA:0:7}"
+    exit 0
+  fi
+  post_status failure "$LABEL failed (exit $code)" || say "could not post $CONTEXT = failure"
+  say "$CONTEXT = failure on ${SHA:0:7} (exit $code)"
+  if [ "$RERUN" = 1 ]; then rerun_remote; else say "gh ci-ok rerun: hand ${SHA:0:7} back to Actions"; fi
+  exit "$code"
+}
+
+cmd_status() {
+  local line
+  load_repo
+  line=$(gh api "repos/$REPO/commits/$SHA/status" \
+    --jq ".statuses[] | select(.context == \"$CONTEXT\") | \"\(.state)  \(.description // \"\")  (\(.updated_at))\"") ||
+    die "could not read the status of ${SHA:0:7}"
+  echo "${SHA:0:7} $CONTEXT: ${line:-none}"
+}
+
+cmd_rerun() {
+  load_repo
+  rerun_remote || exit 1
+}
+
+case "${1:-}" in
+  version | --version) echo "gh ci-ok $VERSION" ;;
+  help) usage ;;
+  "" | -*) cmd_run "$@" ;;
+  run) shift; cmd_run "$@" ;;
+  status) cmd_status ;;
+  rerun) cmd_rerun ;;
+  *) usage >&2; exit 1 ;;
+esac
